@@ -15,7 +15,7 @@ RC_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(RC_ROOT))
 
 from XPointMLTest import XPointDataset, UNet, cachedPgkylDataExists
-from point_metrics import extract_peaks
+from point_metrics import extract_peaks, extract_peaks_lm
 
 
 # Base dirs, overridable via env; same RC_EXTRACT_DIR / RC_CACHE_BASE convention
@@ -80,6 +80,10 @@ def main():
                              "(default: keep all)")
     parser.add_argument("--max-components", type=int, default=20000,
                         help="Bail out and return no peaks above this component count (default: 20000)")
+    parser.add_argument("--peak-method", choices=["cc", "lm"], default="cc",
+                        help="cc = one peak per connected region (default); lm = local maxima")
+    parser.add_argument("--nms-radius", type=int, default=2,
+                        help="Local-maximum window radius for --peak-method lm (default: 2)")
     parser.add_argument("--base-channels", type=int, default=64)
     parser.add_argument("--dropout-rate", type=float, default=0.055)
     args = parser.parse_args()
@@ -126,8 +130,12 @@ def main():
                     logits = model(all_torch)
                     probs = torch.sigmoid(logits)
                 heatmap = probs[0, 0].float().cpu().numpy()
-                rows, cols, confs = extract_peaks(heatmap, threshold=args.threshold,
-                                                  max_components=args.max_components)
+                if args.peak_method == "lm":
+                    rows, cols, confs = extract_peaks_lm(heatmap, threshold=args.threshold,
+                                                         nms_radius=args.nms_radius)
+                else:
+                    rows, cols, confs = extract_peaks(heatmap, threshold=args.threshold,
+                                                      max_components=args.max_components)
                 if args.min_confidence is not None:
                     keep = confs >= args.min_confidence
                     rows, cols, confs = rows[keep], cols[keep], confs[keep]

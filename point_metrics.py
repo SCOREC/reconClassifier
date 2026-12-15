@@ -13,6 +13,28 @@ from scipy.ndimage import maximum as cc_maximum
 
 
 # PEAK EXTRACTION
+def extract_peaks_lm(heatmap, threshold=0.05, nms_radius=2):
+    """One peak per local maximum within nms_radius (can split two nearby X-points sharing one region)."""
+    from scipy.ndimage import maximum_filter
+    from scipy.spatial import cKDTree
+    mx = maximum_filter(heatmap, size=2 * nms_radius + 1, mode="constant", cval=-np.inf)
+    r, c = np.nonzero((heatmap >= mx) & (heatmap >= threshold))
+    s = heatmap[r, c].astype(float)
+    order = np.argsort(-s, kind="stable")
+    r, c, s = r[order], c[order], s[order]
+    if len(r) > 1:  # plateau ties give adjacent duplicates: keep the first of each cluster
+        tree = cKDTree(np.stack([r, c], 1))
+        taken, keep = np.zeros(len(r), bool), []
+        for i in range(len(r)):
+            if taken[i]:
+                continue
+            keep.append(i)
+            taken[tree.query_ball_point((r[i], c[i]), nms_radius)] = True
+        keep = np.array(keep, int)
+        r, c, s = r[keep], c[keep], s[keep]
+    return r, c, s
+
+
 def extract_peaks(heatmap, threshold=0.3, max_components=20000):
     """Extract one (row, col, confidence) peak per connected component above threshold (max-valued pixel in each).
 
