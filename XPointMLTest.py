@@ -342,6 +342,9 @@ class XPointDataset(Dataset):
           )
         fields = loadPgkylDataFromCache(self.xptCacheDir, fnum, fields)
         self.params["axesNorm"] = fields["axesNorm"]
+        opts = [np.asarray(fields[k]).reshape(-1, 2) for k in ("optsMax", "optsMin")
+                if fields[k] is not None and np.size(fields[k]) > 0]
+        opts = np.concatenate(opts).astype(int) if opts else np.zeros((0, 2), int)
 
         if self.verbosity > 0:
           print("time (s) to find X and O points: " + str(timer()-t2))
@@ -383,16 +386,56 @@ class XPointDataset(Dataset):
             "psi": psi_torch,      # shape [1, Nx, Ny]
             "all": all_torch,      # Normalized for training
             "mask": mask_torch,    # shape [1, Nx, Ny]
+            "opts": opts,          # [n, 2] O-point (row, col), max and min
             "x": fields["coords"][0],
             "y": fields["coords"][1],
             "filenameBase": fields["fileName"],
             "params": dict(self.params)  # copy of the params for local plotting
         }
 
+# Field stacks are (psi, Bx, By, Jz, extras...): axis -2 is x, axis -1 is y, Bx = dpsi/dy, By = -dpsi/dx.
+# Scalars move like images, but B is a vector, so reflections and transposes must also negate or
+# swap its components to keep B = z x grad(psi).
+def _flip_rows_fields(x):
+    """Reflect x -> -x (flip axis -2); By changes sign."""
+    x = torch.flip(x, dims=(-2,))
+    x[2] = -x[2]
+    return x
+
+
+def _flip_cols_fields(x):
+    """Reflect y -> -y (flip axis -1); Bx changes sign."""
+    x = torch.flip(x, dims=(-1,))
+    x[1] = -x[1]
+    return x
+
+
+def _transpose_fields(x):
+    """Swap x and y; (Bx, By) -> (-By, -Bx)."""
+    x = x.transpose(-2, -1).clone()
+    bx = x[1].clone()
+    x[1] = -x[2]
+    x[2] = -bx
+    return x
+
+
+def _rot90_fields(x, k):
+    """Same pixel motion as torch.rot90(x, k, dims=(-2, -1)), with B rotated as a vector."""
+    k = int(k) % 4
+    if k == 1:
+        return _transpose_fields(_flip_cols_fields(x))
+    if k == 2:
+        return _flip_cols_fields(_flip_rows_fields(x))
+    if k == 3:
+        return _flip_cols_fields(_transpose_fields(x))
+    return x
+
+
 class XPointPatchDataset(Dataset):
     """On‑the‑fly square crops with data augmentation, balancing positive / background patches."""
     def __init__(self, base_ds, patch=64, pos_ratio=0.5, retries=30, augment=False, seed=None,
-                 noise_std_max=0.02, cutout_prob=0.20):
+                 noise_std_max=0.02, cutout_prob=0.20, vector_aug=False, psi_flip=False,
+                 o_neg_ratio=0.0, phys_aug_only=False):
         """
         Parameters:
         -----------
@@ -420,6 +463,10 @@ class XPointPatchDataset(Dataset):
         self.augment   = augment
         self.noise_std_max = noise_std_max
         self.cutout_prob = cutout_prob
+        self.vector_aug = vector_aug
+        self.psi_flip = psi_flip            # psi -> -psi: every field negates, X-points stay X-points
+        self.o_neg_ratio = o_neg_ratio      # fraction of patches placed on an O-point (hard negatives)
+        self.phys_aug_only = phys_aug_only  # skip noise, brightness/contrast and cutout
         
         # Initialize RNG with seed if provided
         if seed is not None:
@@ -460,19 +507,27 @@ class XPointPatchDataset(Dataset):
         # 75% chance to apply rotation
         if self.rng.random() < 0.75:
             k = self.rng.integers(1, 4)  # 1, 2, or 3 (90°, 180°, 270°)
-            all_data = torch.rot90(all_data, k=k, dims=(-2, -1))
+            all_data = (_rot90_fields(all_data, k) if self.vector_aug
+                        else torch.rot90(all_data, k=k, dims=(-2, -1)))
             mask = torch.rot90(mask, k=k, dims=(-2, -1))
         
         # 2. Random horizontal flip (50% chance)
         if self.rng.random() < 0.5:
-            all_data = torch.flip(all_data, dims=(-1,))
+            all_data = _flip_cols_fields(all_data) if self.vector_aug else torch.flip(all_data, dims=(-1,))
             mask = torch.flip(mask, dims=(-1,))
         
         # 3. Random vertical flip (50% chance)
         if self.rng.random() < 0.5:
-            all_data = torch.flip(all_data, dims=(-2,))
+            all_data = _flip_rows_fields(all_data) if self.vector_aug else torch.flip(all_data, dims=(-2,))
             mask = torch.flip(mask, dims=(-2,))
-        
+
+        # psi -> -psi negates psi, Bx, By and Jz; saddles stay saddles, so the target is unchanged
+        if self.psi_flip and self.rng.random() < 0.5:
+            all_data[:4] = -all_data[:4]
+
+        if self.phys_aug_only:
+            return all_data, mask
+
         # 4. Add Gaussian noise (30% chance)
         # Small noise helps prevent overfitting to exact pixel values
         if self.rng.random() < 0.3:
@@ -519,6 +574,16 @@ class XPointPatchDataset(Dataset):
                 "all": all_data,
                 "mask": mask
             }
+
+        opts = frame.get("opts")
+        if self.o_neg_ratio > 0 and opts is not None and len(opts) and self.rng.random() < self.o_neg_ratio:
+            r, c = opts[self.rng.integers(len(opts))]
+            y0 = int(np.clip(r - self.rng.integers(self.patch), 0, H - self.patch))
+            x0 = int(np.clip(c - self.rng.integers(self.patch), 0, W - self.patch))
+            all_crop = self._crop(frame["all"], y0, x0).clone()
+            crop_mask = self._crop(frame["mask"], y0, x0).clone()
+            all_crop, crop_mask = self._apply_augmentation(all_crop, crop_mask)
+            return {"all": all_crop, "mask": crop_mask}
 
         for attempt in range(self.retries):
             y0 = self.rng.integers(0, H - self.patch + 1)
@@ -739,20 +804,28 @@ class FocalHeatmapLoss(nn.Module):
 
     Reference: Law and Deng, CornerNet (2018); Zhou et al., CenterNet (2019).
     """
-    def __init__(self, alpha=2.0, beta=4.0, eps=1e-6):
+    def __init__(self, alpha=2.0, beta=4.0, eps=1e-6, stable=False):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
         self.eps = eps
+        self.stable = stable
 
     def forward(self, inputs, targets):
-        # inputs are raw logits; squash to probabilities and clamp for log stability
-        pred = torch.sigmoid(inputs).clamp(self.eps, 1.0 - self.eps)
+        if self.stable:
+            # float32 + logsigmoid: under bf16 autocast, clamp(1 - eps) rounds to 1.0 and log(1 - p) = -inf
+            x, targets = inputs.float(), targets.float()
+            pred = torch.sigmoid(x)
+            log_p, log_1mp = F.logsigmoid(x), F.logsigmoid(-x)
+        else:
+            # inputs are raw logits; squash to probabilities and clamp for log stability
+            pred = torch.sigmoid(inputs).clamp(self.eps, 1.0 - self.eps)
+            log_p, log_1mp = torch.log(pred), torch.log(1 - pred)
         pos_mask = targets.eq(1).float()
         neg_mask = 1.0 - pos_mask
 
-        pos_loss = -((1 - pred) ** self.alpha) * torch.log(pred) * pos_mask
-        neg_loss = -((1 - targets) ** self.beta) * (pred ** self.alpha) * torch.log(1 - pred) * neg_mask
+        pos_loss = -((1 - pred) ** self.alpha) * log_p * pos_mask
+        neg_loss = -((1 - targets) ** self.beta) * (pred ** self.alpha) * log_1mp * neg_mask
 
         n_pos = pos_mask.sum().clamp(min=1.0)
         return (pos_loss.sum() + neg_loss.sum()) / n_pos
@@ -809,6 +882,39 @@ def train_one_epoch(model, loader, criterion, optimizer, device, scaler, use_amp
         benchmark.end_epoch()
     
     return running_loss / len(loader) if len(loader) > 0 else 0.0
+
+def val_point_f1(model, frames_ds, cache_dir, device, use_amp, amp_dtype, method="cc", radius=5.0):
+    """Best point-level F1 over confidence cutoffs on full validation frames; returns (f1, cutoff)."""
+    from point_metrics import extract_peaks, extract_peaks_lm, match_points
+    floor = 0.05 if method == "lm" else 0.3
+    cuts = [c for c in np.round(np.arange(0.05, 0.91, 0.05), 2) if c >= floor]
+    counts = {c: [0, 0, 0] for c in cuts}
+    model.eval()
+    with torch.no_grad():
+        for i in range(len(frames_ds)):
+            item = frames_ds[i]
+            x = item["all"].unsqueeze(0).to(device)
+            with autocast(device_type='cuda', dtype=amp_dtype, enabled=use_amp):
+                hm = torch.sigmoid(model(x))[0, 0].float().cpu().numpy()
+            gt = np.load(Path(cache_dir) / f"{item['fnum']}_xpts.npy").reshape(-1, 2)
+            finder = extract_peaks_lm if method == "lm" else extract_peaks
+            rows, cols, confs = finder(hm, threshold=floor)
+            pts = np.stack([rows, cols], 1) if len(rows) else np.zeros((0, 2), int)
+            for c in cuts:
+                k = confs >= c
+                r = match_points(pts[k], gt, radius=radius, pred_confidence=confs[k])
+                counts[c][0] += r["tp"]; counts[c][1] += r["fp"]; counts[c][2] += r["fn"]
+    model.train()
+    best = (0.0, cuts[0])
+    for c in cuts:
+        tp, fp, fn = counts[c]
+        p = tp / (tp + fp) if tp + fp else 0.0
+        rc = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2 * p * rc / (p + rc) if p + rc else 0.0
+        if f1 > best[0]:
+            best = (f1, float(c))
+    return best
+
 
 def validate_one_epoch(model, loader, criterion, device, use_amp, amp_dtype):
     model.eval()
@@ -988,9 +1094,9 @@ def plot_training_history(train_losses, val_loss, save_path='plots/training_hist
     plt.grid(True, linestyle='--', alpha=0.7)
     
     # Add some padding to y-axis to make visualization clearer
-    ymin = min(min(train_losses), min(val_loss)) * 0.9
-    ymax = max(max(train_losses), max(val_loss)) * 1.1
-    plt.ylim(ymin, ymax)
+    finite = [v for v in list(train_losses) + list(val_loss) if np.isfinite(v)]
+    if finite:
+        plt.ylim(min(finite) * 0.9, max(finite) * 1.1)
     
     plt.savefig(save_path, dpi=300)
     print(f"Training history plot saved to {save_path}")
@@ -1031,6 +1137,24 @@ def parseCommandLineArgs():
                              'or gaussian heatmap with std=gaussianSigma')
     parser.add_argument('--gaussianSigma', type=float, default=3.0,
                         help='std (in pixels) of the Gaussian for gaussian targets (default: 3.0)')
+    parser.add_argument('--vectorAug', action='store_true',
+                        help='flip/rotate Bx, By as vector components so B stays consistent with psi')
+    parser.add_argument('--psiFlipAug', action='store_true',
+                        help='also flip the sign of psi (all four fields negate) in half of the training patches')
+    parser.add_argument('--oPointNegRatio', type=float, default=0.0,
+                        help='fraction of training patches placed on an O-point as hard negatives (default: 0)')
+    parser.add_argument('--physAugOnly', action='store_true',
+                        help='skip noise, brightness/contrast and cutout; keep only the flips and rotations')
+    parser.add_argument('--patchSize', type=int, default=64,
+                        help='square training/validation patch size in pixels (default: 64)')
+    parser.add_argument('--stableLoss', action='store_true',
+                        help='compute FocalHeatmapLoss in float32 with logsigmoid (no -inf under bf16)')
+    parser.add_argument('--selectByF1', action='store_true',
+                        help='save best_model.pt and early-stop on validation point F1, not validation loss')
+    parser.add_argument('--f1Interval', type=int, default=10,
+                        help='epochs between validation point-F1 evaluations (default: 10)')
+    parser.add_argument('--peakMethod', choices=['cc', 'lm'], default='cc',
+                        help='peak finder for validation F1: cc = one per connected region, lm = local maxima')
     parser.add_argument('--warmupEpochs', type=int, default=0,
                         help='number of linear warmup epochs before cosine decay (default: 0)')
     parser.add_argument('--swa', action='store_true',
@@ -1333,9 +1457,11 @@ def main():
             target_type=args.targetType, gaussian_sigma=args.gaussianSigma)
     
     # Enable augmentation for training, disable for validation
-    train_crop = XPointPatchDataset(train_dataset, patch=64, pos_ratio=args.posRatio, retries=30, 
-                                    augment=True, seed=args.seed)
-    val_crop   = XPointPatchDataset(val_dataset, patch=64, pos_ratio=0.5, retries=30, 
+    train_crop = XPointPatchDataset(train_dataset, patch=args.patchSize, pos_ratio=args.posRatio, retries=30,
+                                    augment=True, seed=args.seed, vector_aug=args.vectorAug,
+                                    psi_flip=args.psiFlipAug, o_neg_ratio=args.oPointNegRatio,
+                                    phys_aug_only=args.physAugOnly)
+    val_crop   = XPointPatchDataset(val_dataset, patch=args.patchSize, pos_ratio=0.5, retries=30,
                                     augment=False, seed=args.seed)
 
     t1 = timer()
@@ -1396,7 +1522,7 @@ def main():
         if args.targetType != 'gaussian':
             print(f"WARNING: heatmap_focal loss is intended for Gaussian targets, "
                   f"but --targetType={args.targetType}. Continuing anyway.")
-        criterion = FocalHeatmapLoss(alpha=args.heatmapAlpha, beta=args.heatmapBeta)
+        criterion = FocalHeatmapLoss(alpha=args.heatmapAlpha, beta=args.heatmapBeta, stable=args.stableLoss)
         print(f"Loss function: FocalHeatmapLoss (alpha={args.heatmapAlpha}, beta={args.heatmapBeta})")
     else:
         criterion = DiceLoss(smooth=1.0)
@@ -1478,6 +1604,7 @@ def main():
 
     # Early stopping setup
     patience_counter = 0
+    best_val_f1 = -1.0
     
     num_epochs = args.epochs
     for epoch in range(start_epoch, num_epochs):
@@ -1510,7 +1637,20 @@ def main():
             scheduler.step()
         
         # Check for improvement
-        if val_loss[-1] < best_val_loss - args.early_stop_min_delta:
+        if args.selectByF1:
+            # Keep the checkpoint with the best validation point F1, the metric we report.
+            best_val_loss = min(best_val_loss, val_loss[-1])
+            if (epoch + 1) % args.f1Interval == 0 or epoch == num_epochs - 1:
+                f1, cut = val_point_f1(model, val_dataset, args.xptCacheDir, device, use_amp,
+                                       amp_dtype, args.peakMethod)
+                if f1 > best_val_f1:
+                    best_val_f1, patience_counter = f1, 0
+                    print(f"   New best validation point F1: {f1:.4f} (cutoff {cut:.2f})")
+                    torch.save(model.state_dict(), os.path.join(checkpoint_dir, "best_model.pt"))
+                else:
+                    patience_counter += args.f1Interval
+                    print(f"   Validation point F1: {f1:.4f} (cutoff {cut:.2f})")
+        elif val_loss[-1] < best_val_loss - args.early_stop_min_delta:
             best_val_loss = val_loss[-1]
             patience_counter = 0
             print(f"   New best validation loss: {best_val_loss:.6f}")
